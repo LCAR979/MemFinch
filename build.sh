@@ -10,9 +10,10 @@ cat > "$d/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>内存透镜</string>
 <key>CFBundleExecutable</key><string>MemFinch</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>0.1.1</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
-swiftc -module-cache-path .cache -swift-version 5 -O -import-objc-header Probe.h *.swift -o "$d/MacOS/MemFinch"
+swiftc -target "$(uname -m)-apple-macosx14.0" -module-cache-path .cache -swift-version 5 -O -import-objc-header Probe.h *.swift -o "$d/MacOS/MemFinch"
 codesign --force --sign - MemFinch.app
