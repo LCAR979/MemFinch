@@ -12,7 +12,7 @@ cat > "$d/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>内存透镜</string>
 <key>CFBundleExecutable</key><string>MemFinch</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1.1</string>
+<key>CFBundleShortVersionString</key><string>0.1.2</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSUIElement</key><true/>
 </dict></plist>
