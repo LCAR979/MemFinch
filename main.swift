@@ -19,21 +19,13 @@ m.tick(!preview && !smoke, visible: preview || smoke)
 nav.tab = preview ? (mode == "compactHistory" ? 1 : Int(mode) ?? 0) : 0
 if preview && mode == "dev" { nav.selected = devTools }
 
-func placement(_ anchor: NSRect, _ screen: NSRect, _ size: NSSize) -> NSRect {
-  let safe = screen.insetBy(dx: 8, dy: 8)
-  let x = min(max(anchor.midX - size.width / 2, safe.minX), safe.maxX - size.width)
-  let top = anchor.maxY < screen.maxY - 50 ? safe.maxY : min(safe.maxY, anchor.minY - 5)
-  return NSRect(
-    x: x.rounded(.down), y: max(safe.minY, top - size.height).rounded(.down), width: size.width,
-    height: size.height)
-}
 func testPlacement() {
   for x: CGFloat in [-1800, 0, 1700] {
     let screen = NSRect(x: x, y: 74, width: 1920, height: 976)
     for a: CGFloat in [0, 1000, 1900] {
-      let f = placement(
+      let f = statusPlacement(
         NSRect(x: x + a, y: 1113, width: 28, height: 24), screen, NSSize(width: 332, height: 263))
-      precondition(screen.contains(f) && f.maxY <= 1042)
+      precondition(screen.contains(f) && f.maxY == 1046)
     }
   }
 }
@@ -136,14 +128,12 @@ final class Handler: NSObject, NSWindowDelegate {
       p.close()
       return
     }
-    guard let bar = sender.window, let screen = bar.screen ?? NSScreen.main else { return }
     m.tick(false)
-    let anchor = bar.convertToScreen(sender.convert(sender.bounds, to: nil))
     let p = Flyout(
       contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
       defer: false)
     let host = menuHost(m, p, open: open)
-    let rect = placement(anchor, screen.visibleFrame, host.fittingSize)
+    guard let rect = statusFrame(sender, size: host.fittingSize) else { return }
     p.isReleasedWhenClosed = false
     p.isFloatingPanel = true
     p.level = .popUpMenu
@@ -180,6 +170,7 @@ final class Handler: NSObject, NSWindowDelegate {
     item = entry
     entry.button?.target = self
     entry.button?.action = #selector(toggle(_:))
+    entry.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
     m.status = { value in
       let title = "内存压力" + value
       entry.button?.image = MemoryIcon.image(m.p)

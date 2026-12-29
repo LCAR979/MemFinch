@@ -248,7 +248,7 @@ struct Quick: View {
           Image(systemName: "slider.horizontal.3").frame(width: 28, height: 28).contentShape(
             Rectangle())
         }.help("规则").accessibilityLabel("规则").checked("rules")
-        Button(action: showProductInfo) {
+        Button(action: { AboutWindow.shared.present() }) {
           Image(systemName: "info.circle").frame(width: 28, height: 28).contentShape(Rectangle())
         }.help("关于 MemFinch").accessibilityLabel("关于 MemFinch")
         Button {
@@ -370,19 +370,4 @@ struct QuitResult: View {
       if lines.count > 2 { Text(lines[2]).foregroundStyle(.secondary).monospacedDigit() }
     }
   }
-}
-
-@MainActor
-func showProductInfo() {
-    let dialog = NSAlert()
-    let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
-    dialog.messageText = "MemFinch " + version
-    dialog.informativeText = "LCAR979\nhttps://lcar979.github.io/\n\nMIT 许可证"
-    dialog.addButton(withTitle: "关闭")
-    dialog.addButton(withTitle: "产品主页")
-    NSApp.activate(ignoringOtherApps: true)
-    if dialog.runModal() == .alertSecondButtonReturn,
-       let url = URL(string: "https://lcar979.github.io/") {
-        NSWorkspace.shared.open(url)
-    }
 }
