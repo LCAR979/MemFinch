@@ -7,7 +7,7 @@ struct Editor: View {
   @State var minutes: String
   @State var limit: Int
   @State var timed: Bool
-  @State var force: Bool
+  @State var critical: Bool
   @State var confirm = false
   init(m: Monitor, t: Target) {
     self.m = m
@@ -16,14 +16,17 @@ struct Editor: View {
     _timed = State(initialValue: (old?.minutes ?? 30) > 0)
     _minutes = State(initialValue: String((old?.minutes ?? 0) > 0 ? old!.minutes : 30))
     _limit = State(initialValue: old?.limit ?? 2048)
-    _force = State(initialValue: !platform(t.id) && old?.force == true)
+    _critical = State(initialValue: old?.critical ?? false)
   }
-  var valid: Bool { !timed || (1...1440).contains(Int(minutes) ?? 0) }
-  var action: String { platform(t.id) ? "关闭模拟设备" : force ? "强制退出" : "请求退出" }
+  var validTime: Bool { !timed || (1...1440).contains(Int(minutes) ?? 0) }
+  var valid: Bool { (timed || critical) && validTime }
+  var rule: Rule {
+    Rule(limit: limit, critical: critical, bundle: t.bundle, minutes: timed ? Int(minutes) ?? 0 : 0)
+  }
   @FocusState private var typing: Bool
   private let levels = [512, 1024, 2048, 3072, 4096, 6144, 8192, 10240, 12288]
   private var index: Int { levels.firstIndex(of: limit) ?? 2 }
-  func adjust(_ d: Int) -> some View {
+  func adjust(_ d: Int, timed: Bool) -> some View {
     let next = min(1441, max(0, Int(minutes) ?? 0)) + d
     return Button {
       if timed {
@@ -38,58 +41,58 @@ struct Editor: View {
     }.buttonStyle(.plain).disabled(
       timed ? !(1...1440).contains(next) : !levels.indices.contains(index + d)
     )
-    .accessibilityLabel(d > 0 ? "增加" : "减少").checked(d > 0 ? "plus" : "minus")
+    .accessibilityLabel(d > 0 ? "增加" : "减少").checked(
+      (timed ? "idle-" : "memory-") + (d > 0 ? "plus" : "minus"))
+  }
+  func field(timed: Bool) -> some View {
+    let title = timed ? "连续后台" : "内存危急"
+    let enabled = timed ? $timed : $critical
+    return GridRow {
+      Toggle(title, isOn: enabled).toggleStyle(.checkbox).checked(title)
+      VStack(alignment: .leading, spacing: 5) {
+        HStack(spacing: 8) {
+          adjust(-1, timed: timed)
+          Spacer(minLength: 0)
+          if timed {
+            TextField("分钟", text: $minutes).multilineTextAlignment(.trailing)
+              .textFieldStyle(.plain).font(.system(size: 18, weight: .medium, design: .rounded))
+              .monospacedDigit()
+              .frame(width: max(28, CGFloat(min(4, minutes.count)) * 12 + 4)).focused($typing)
+              .accessibilityLabel("连续在后台的分钟数")
+            Text("分钟").foregroundStyle(.secondary).padding(.trailing, 3)
+          } else {
+            Text("占用至少").foregroundStyle(.secondary)
+            Menu {
+              ForEach(levels, id: \.self) { n in Button(memory(n)) { limit = n } }
+            } label: {
+              Text(memory(limit)).monospacedDigit()
+            }
+            .menuStyle(.borderlessButton).fixedSize()
+          }
+          Spacer(minLength: 0)
+          adjust(1, timed: timed)
+        }.padding(.horizontal, 6).frame(height: 38).background(
+          Color.primary.opacity(0.025), in: controlShape
+        )
+        .overlay(
+          controlShape.strokeBorder(
+            timed && !validTime
+              ? warningInk
+              : typing && timed ? ocean.opacity(0.48) : Color.secondary.opacity(0.24),
+            lineWidth: typing && timed ? 1.4 : 1))
+        if timed && !validTime {
+          Text("请输入 1 到 1440 之间的整数").foregroundStyle(warningInk).font(.callout)
+        }
+      }.disabled(!enabled.wrappedValue).opacity(enabled.wrappedValue ? 1 : 0.55)
+    }
   }
   var fields: some View {
-    Grid(alignment: .leading, horizontalSpacing: 21, verticalSpacing: 19) {
-      GridRow {
-        Text("触发条件")
-        RuleChoice(value: $timed, yes: "后台闲置", no: "内存危急")
-      }
-      GridRow {
-        Text(timed ? "闲置时间" : "占用至少")
-        VStack(alignment: .leading, spacing: 5) {
-          HStack(spacing: 8) {
-            adjust(-1)
-            Spacer(minLength: 0)
-            if timed {
-              TextField("分钟", text: $minutes).multilineTextAlignment(.trailing)
-                .textFieldStyle(.plain).font(.system(size: 18, weight: .medium, design: .rounded))
-                .monospacedDigit()
-                .frame(width: max(28, CGFloat(min(4, minutes.count)) * 12 + 4)).focused($typing)
-                .accessibilityLabel("闲置分钟数")
-              Text("分钟").foregroundStyle(.secondary).padding(.trailing, 3)
-            } else {
-              Menu {
-                ForEach(levels, id: \.self) { n in Button(memory(n)) { limit = n } }
-              } label: {
-                Text(memory(limit)).monospacedDigit()
-              }
-              .menuStyle(.borderlessButton).fixedSize()
-            }
-            Spacer(minLength: 0)
-            adjust(1)
-          }.padding(.horizontal, 6).frame(height: 38).background(
-            Color.primary.opacity(0.025), in: controlShape
-          )
-          .overlay(
-            controlShape.strokeBorder(
-              !valid
-                ? warningInk
-                : typing && timed ? ocean.opacity(0.48) : Color.secondary.opacity(0.24),
-              lineWidth: typing && timed ? 1.4 : 1))
-          if !valid { Text("请输入 1 到 1440 之间的整数").foregroundStyle(warningInk).font(.callout) }
-        }
-      }
-      GridRow {
-        Text("执行操作")
-        if platform(t.id) {
-          Text(action).frame(height: 35)
-        } else {
-          RuleChoice(
-            value: Binding(get: { !force }, set: { force = !$0 }), yes: "请求退出", no: "强制退出",
-            danger: true)
-        }
+    VStack(alignment: .leading, spacing: 14) {
+      Text(timed || critical ? "满足任一条件时退出" : "请至少选择一个退出条件")
+        .foregroundStyle(timed || critical ? Color.primary : warningInk)
+      Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
+        field(timed: true)
+        field(timed: false)
       }
     }
   }
@@ -105,12 +108,9 @@ struct Editor: View {
             .keyboardShortcut(.cancelAction)
           Button(m.rules[t.id] == nil ? "启用规则" : "更新规则") {
             guard !smoke, !preview, valid else { return }
-            m.set(
-              t.id,
-              Rule(limit: limit, force: force, bundle: t.bundle, minutes: timed ? Int(minutes)! : 0)
-            )
+            m.set(t.id, rule)
             dismiss()
-          }.buttonStyle(LensAction(kind: force ? .destructive : .primary))
+          }.buttonStyle(LensAction(kind: platform(t.id) ? .primary : .destructive))
         }
       } else {
         fields
@@ -142,9 +142,8 @@ struct Editor: View {
     }
   }
   var summary: String {
-    let condition = timed ? "后台闲置 " + minutes + " 分钟后" : "内存压力危急且后台占用达到 " + memory(limit) + " 时"
-    if platform(t.id) { return condition + "，关闭唯一运行的模拟设备。调试和测试会中断。" }
-    if force { return condition + "，强制退出应用。未保存的内容可能丢失。" }
+    let condition = rule.condition + "时，"
+    if platform(t.id) { return condition + "退出唯一运行的模拟设备。调试和测试会中断。" }
     let risk: String
     switch t.id {
     case devTools: risk = "可能中断小程序调试。"
@@ -153,6 +152,6 @@ struct Editor: View {
     case bluePath: risk = "可能中断所有运行中的实例。"
     default: risk = "可能中断后台任务。"
     }
-    return condition + "，请求应用退出。" + risk
+    return condition + "先请求应用退出，10 秒后仍在后台运行则强制退出。未保存的内容可能丢失。" + risk
   }
 }

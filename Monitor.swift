@@ -68,6 +68,7 @@ struct HistoryStore {
   }
 }
 final class Monitor: ObservableObject {
+  @Published var manualState: ManualState = .ready
   var forcing = Set<String>()
   @Published var groups = [Group]()
   @Published var p: Int32 = 0
@@ -80,20 +81,23 @@ final class Monitor: ObservableObject {
   }
   var totalText: String { "\(capacity >> 30) GiB" }
   var usageLabel: String { "内存已用 " + usedText + " / " + totalText }
-  var idle = [String: Activity]()
-  @Published var elapsed = [String: Int]()
+  private var idle = [String: BackgroundTimer]()
+  private var pendingQuit = Set<String>()
+  var elapsed = [String: Int]()
   @Published var history = [Sample]()
   @Published var rules = [String: Rule]()
-  @Published var events = [String]()
+  private var events = [String]()
   @Published var error = ""
   var store = HistoryStore(
     file: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
       .appendingPathComponent("MemoryLens/history.json"))
   let prefs = UserDefaults.standard
   var gate = Gate()
+  private var launches = SimulatorLaunches()
   var simulatorRevision = 0
   var status: ((String) -> Void)?
-  init() {
+  init(loadSavedState: Bool = true) {
+    guard loadSavedState else { return }
     do { history = try store.load() } catch { self.error = "历史读取失败，已暂停写入" }
     if let data = prefs.data(forKey: "rules") {
       rules = (try? JSONDecoder().decode([String: Rule].self, from: data)) ?? [:]
@@ -114,13 +118,37 @@ final class Monitor: ObservableObject {
     simulatorRevision &+= 1
     gate.since.removeAll()
     if let path {
+      pendingQuit.remove(path)
       idle[path] = nil
       elapsed[path] = nil
     } else {
-      idle.removeAll()
+      pendingQuit.removeAll()
+      // Sleep interrupts pending actions, but the same app stays in the background.
       elapsed.removeAll()
     }
   }
+  // Cancel a pending escalation even if the build finishes before its deadline.
+  func observeDevelopment(_ snapshot: [Group]) -> Set<String> {
+    let hasDevice = snapshot.contains { $0.id == "sim" && $0.singleMachine != nil }
+    var targets = protectedTargets(snapshot) { hasDevice && buildTargetsSimulator($0) }
+    if launches.changed(snapshot) { targets.insert("sim") }
+    if !targets.isDisjoint(with: forcing.intersection(["sim", "android"])) {
+      simulatorRevision &+= 1
+    }
+    for id in targets where rules[id] != nil {
+      idle[id] = nil
+      elapsed[id] = nil
+      pendingQuit.remove(id)
+    }
+    return targets
+  }
+
+  func backgroundDuration(_ id: String, at now: Date, instance: UInt64, active: Bool) -> Int {
+    let seconds = idle[id, default: BackgroundTimer()].update(now, instance, active)
+    elapsed[id] = seconds
+    return seconds
+  }
+
   func tick(_ live: Bool = true, visible: Bool = true) {
     let levelNow = pressure()
     if live && !visible && rules.isEmpty && history.last?.p == levelNow
@@ -151,16 +179,19 @@ final class Monitor: ObservableObject {
       }
     }
     guard !rules.isEmpty else { return }
+    let protected = observeDevelopment(groups)
     var options = [String]()
     var timed = [String]()
     var machines = [String: (Group, Rule, ProcessRow)]()
     for g in groups {
-      guard let r = rules[g.id] else { continue }
+      guard let r = rules[g.id], !protected.contains(g.id), !forcing.contains(g.id) else {
+        continue
+      }
       let key: String
       let active: Bool
       let instance: UInt64
       if g.id == "sim" || g.id == "android" {
-        guard r.bundle == g.id, !r.force, let root = g.singleMachine else {
+        guard r.bundle == g.id, let root = g.singleMachine else {
           idle[g.id] = nil
           elapsed[g.id] = nil
           continue
@@ -176,45 +207,76 @@ final class Monitor: ObservableObject {
         active = a.isActive
       }
       if r.minutes > 0 {
-        var counters = [UInt64: (UInt64, UInt64)]()
-        for row in g.rows { counters[UInt64(row.id)] = (row.cpu, row.io) }
-        if idle[g.id] == nil {
-          idle[g.id] = Activity(start: now, previous: now, counters: [:], instance: instance)
-        }
-        let duration = idle[g.id]!.elapsed(now, instance, counters, active)
-        elapsed[g.id] = duration
+        let duration = backgroundDuration(g.id, at: now, instance: instance, active: active)
         if idleReady(r, duration) { timed.append(key) }
-      } else if qualifies(r, g.size, p, active, r.bundle) {
+      }
+      if qualifies(r, g.size, p, active, r.bundle) {
         options.append(key)
       }
     }
-    guard let key = gate.choose(options + timed, at: now) else { return }
+    guard let choice = gate.choose(critical: options, idle: timed, at: now) else { return }
+    let key = choice.key
+    let byIdle = choice.byIdle
     if let (group, rule, root) = machines[key] {
-      shutdownMachine(group, rule, root)
+      shutdownMachine(group, root: root, automatic: (rule, byIdle))
       return
     }
     for g in groups {
       guard let r = rules[g.id], let a = g.eligible, !a.isActive, a.bundleIdentifier == r.bundle,
         key == "\(a.processIdentifier)-\(inspectPID(a.processIdentifier).born)",
-        r.minutes > 0 || qualifies(r, g.size, pressure(), a.isActive, a.bundleIdentifier)
+        byIdle
+          ? idleReady(r, elapsed[g.id] ?? 0)
+          : qualifies(r, g.size, pressure(), a.isActive, a.bundleIdentifier),
+        let target = QuitCheck(a), !forcing.contains(g.id)
+      else { continue }
+      let fresh = scan()
+      let busy = observeDevelopment(fresh)
+      guard !busy.contains(g.id), let current = fresh.first(where: { $0.id == g.id })?.eligible,
+        target.matches(current), !current.isActive, forcing.insert(g.id).inserted
       else { continue }
       reset(g.id)
       prefs.set(now, forKey: "lastAction")
-      let ok = r.force ? a.forceTerminate() : a.terminate()
-      let action = r.force ? "强退" : "退出"
-      log(
-        (r.minutes > 0 ? "闲置 " : "危急 ") + "\(g.name)（\(memory(g.size))），\(action)请求"
-          + (ok ? "已发出" : "失败"))
-      if ok {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
-          if a.isTerminated {
-            self.log(g.name + " 原进程已退出\n" + ReleaseReport.inspect(g).detail)
-          } else {
-            self.log(g.name + " 仍在运行，请检查保存提示")
-          }
-        }
-      }
+      pendingQuit.insert(g.id)
+      let prefix = (byIdle ? "后台超时 " : "危急 ") + g.name + "（" + memory(g.size) + "），"
+      automaticQuit(
+        request: { current.terminate() },
+        exited: { target.exited },
+        force: {
+          let latest = scan()
+          _ = self.observeDevelopment(latest)
+          guard self.pendingQuit.contains(g.id), self.rules[g.id] == r,
+            let current = latest.first(where: { $0.id == g.id })?.eligible,
+            !current.isActive,
+            NSWorkspace.shared.frontmostApplication?.processIdentifier != target.pid
+          else { return nil }
+          return target.force(current)
+        },
+        log: { self.log(prefix + $0) },
+        finish: { result in
+          self.pendingQuit.remove(g.id)
+          self.forcing.remove(g.id)
+          self.log(g.name + result + (target.exited ? "\n" + ReleaseReport.inspect(g).detail : ""))
+        })
       break
+    }
+  }
+}
+
+// Both AppKit calls can return before the process exits.
+func automaticQuit(
+  request: () -> Bool, exited: @escaping () -> Bool, force: @escaping () -> Bool?,
+  log: @escaping (String) -> Void, finish: @escaping (String) -> Void,
+  after: @escaping (Int, @escaping () -> Void) -> Void = { seconds, work in
+    DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(seconds), execute: work)
+  }
+) {
+  log(request() ? "退出请求已发出" : "退出请求失败")
+  after(10) {
+    if exited() { return finish(" 原进程已退出") }
+    guard let sent = force() else { return finish(" 已取消强制退出") }
+    log(sent ? "强制退出请求已发出" : "强制退出请求失败")
+    after(3) {
+      finish(exited() ? " 原进程已退出" : sent ? " 仍在运行，未确认退出" : " 强制退出请求失败")
     }
   }
 }

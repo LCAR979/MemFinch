@@ -3,6 +3,7 @@ import SwiftUI
 let args = CommandLine.arguments
 if args.contains("--test") {
   testLogic()
+  testManualQuit()
   testIncidents()
   testPlacement()
   try! testHistoryStore()
@@ -188,7 +189,7 @@ final class Handler: NSObject, NSWindowDelegate {
     RunLoop.main.add(timer, forMode: .common)
   }
   func verify() {
-    if args.contains("--benchmark") && !args.contains("--full") {
+    if args.contains("--rules-only") || (args.contains("--benchmark") && !args.contains("--full")) {
       open(2, nil)
       exerciseEditor(window!)
       return
@@ -198,6 +199,9 @@ final class Handler: NSObject, NSWindowDelegate {
     }
     if args.contains("--benchmark") { benchmarkStart = inspectPID(getpid()).cpu }
     NSApp.activate(ignoringOtherApps: true)
+    waitForUI(3, until: { NSApp.isActive }) { self.verifyPanel(button) }
+  }
+  func verifyPanel(_ button: NSStatusBarButton) {
     button.performClick(nil)
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
       guard let p = self.panel, p.isVisible, let v = p.contentView,
@@ -220,31 +224,7 @@ final class Handler: NSObject, NSWindowDelegate {
           exerciseFamily(window)
         }
       }
-      guard let entry = m.groups.prefix(5).first(where: { $0.manualTarget != nil }) else {
-        print("No eligible running application")
-        expandPanel()
-        return
-      }
-      guard let button = Probe.views.object(forKey: ("force-" + entry.id) as NSString),
-        button.window === p
-      else { exit(14) }
-      let original = p.frame
-      clickProbe(button, p)
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-        guard let cancel = Probe.views.object(forKey: "cancel-force"), cancel.window === p else {
-          exit(15)
-        }
-        print("compact", p.frame)
-        guard p.frame.height < original.height, p.frame.maxY == original.maxY else { exit(17) }
-        capture(v, "force-confirm.png")
-        clickProbe(cancel, p)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-          guard entry.manualTarget != nil && m.forcing.isEmpty else { exit(16) }
-          guard p.frame == original else { exit(18) }
-          print("Force confirmation cancelled")
-          expandPanel()
-        }
-      }
+      exerciseManualQuit(p, v, expandPanel)
     }
   }
 }

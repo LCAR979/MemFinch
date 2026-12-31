@@ -63,35 +63,3 @@ struct LensAction: ButtonStyle {
     }.contentShape(controlShape).opacity(enabled ? (configuration.isPressed ? 0.6 : 1) : 0.4)
   }
 }
-
-struct RuleChoice: View {
-  @Binding var value: Bool
-  let yes: String, no: String
-  var danger = false
-  var body: some View {
-    HStack(spacing: 8) {
-      ForEach([true, false], id: \.self) { flag in
-        let selected = value == flag
-        let tone = danger && !flag ? warningInk : ocean
-        Button {
-          value = flag
-        } label: {
-          Text(flag ? yes : no).fontWeight(selected ? .semibold : .regular).frame(
-            maxWidth: .infinity
-          ).frame(height: 35)
-            .foregroundStyle(selected ? tone : Color.primary)
-            .background(
-              selected ? tone.opacity(0.12) : Color.primary.opacity(0.025),
-              in: controlShape
-            )
-            .overlay(
-              controlShape.strokeBorder(
-                selected ? tone.opacity(0.42) : Color.secondary.opacity(0.19), lineWidth: 1)
-            )
-            .contentShape(controlShape)
-        }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
-          .checked(flag ? yes : no)
-      }
-    }
-  }
-}

@@ -131,13 +131,10 @@ struct Quick: View {
   let open: (Int, String?) -> Void
   var resize: (CGFloat) -> Void = { _ in }
   @State private var hover: String?
-  @State private var pending: QuitCheck?
-  @State private var busy = false
-  @State private var result: String?
   var body: some View {
     ZStack {
-      if let pending {
-        confirmation(pending)
+      if case .confirm(let target) = m.manualState {
+        confirmation(target)
       } else {
         list
       }
@@ -151,32 +148,16 @@ struct Quick: View {
 
   func confirmation(_ target: QuitCheck) -> some View {
     VStack(alignment: .leading, spacing: 12) {
-      if let result {
-        QuitResult(message: result)
-        HStack {
-          Spacer()
-          Button("返回") {
-            self.result = nil
-            pending = nil
-          }.buttonStyle(LensAction(kind: .primary)).checked("return-list")
-        }
-      } else {
-        Text("强制退出" + label(target.path) + "？").font(.title3.bold()).lineLimit(2).truncationMode(
-          .middle)
-        Text("将一并清理专用渲染和图形进程。任务可能中断，未保存的内容可能丢失。").fixedSize(horizontal: false, vertical: true)
-        HStack {
-          Spacer()
-          Button("取消") { pending = nil }.buttonStyle(LensAction(kind: .cancel)).checked(
-            "cancel-force")
-          Button(busy ? "正在退出…" : "强制退出") {
-            guard !busy, !smoke, !preview else { return }
-            busy = true
-            m.manualForce(target) { message in
-              result = message
-              busy = false
-            }
-          }.buttonStyle(LensAction(kind: .destructive)).disabled(smoke || preview)
-        }.disabled(busy)
+      Text("强制退出" + label(target.path) + "？").font(.title3.bold()).lineLimit(2).truncationMode(
+        .middle)
+      Text("应用在 10 秒后仍未退出。请先检查保存提示，强制退出可能丢失未保存的内容。")
+        .fixedSize(horizontal: false, vertical: true)
+      HStack {
+        Spacer()
+        Button("取消") { m.manualState = .ready }.buttonStyle(LensAction(kind: .cancel)).checked(
+          "cancel-force")
+        Button("强制退出") { m.confirmManualForce() }
+          .buttonStyle(LensAction(kind: .destructive)).disabled(smoke || preview)
       }
     }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(
       .vertical, 17)
@@ -199,7 +180,9 @@ struct Quick: View {
     VStack(spacing: 0) {
       usageHeader
       ForEach(m.groups.prefix(5)) { g in
-        let target = g.manualTarget
+        let canQuit = platform(g.id) ? g.singleMachine != nil : g.manualTarget != nil
+        let unavailable = platform(g.id) ? "仅支持关闭唯一运行的模拟设备" : "无法确认第三方应用的主进程"
+        let action = (platform(g.id) ? "关闭" : "退出") + label(g.id)
         HStack(spacing: 4) {
           Button {
             open(0, g.id)
@@ -217,19 +200,34 @@ struct Quick: View {
             }.frame(height: 33).contentShape(Rectangle())
           }.buttonStyle(.plain)
           Button {
-            if let target { pending = target }
+            m.manualQuit(g)
           } label: {
             Image(systemName: "xmark.circle").font(.system(size: 14)).frame(width: 26, height: 30)
               .contentShape(Rectangle())
           }.buttonStyle(.plain).foregroundStyle(
-            target == nil ? Color.secondary.opacity(0.35) : Color.secondary
+            canQuit ? Color.secondary : Color.secondary.opacity(0.35)
           )
-          .disabled(target == nil)
-          .help(target == nil ? "仅支持能确认主进程的第三方应用" : "强制退出" + label(g.id))
-          .accessibilityLabel("强制退出" + label(g.id)).checked("force-" + g.id)
+          .disabled(!canQuit || m.manualState.busy || m.forcing.contains(g.id))
+          .help(canQuit ? action : unavailable)
+          .accessibilityLabel(action).checked("quit-" + g.id)
         }.padding(.leading, 8).padding(.trailing, 3)
           .background(hover == g.id ? Color.secondary.opacity(0.105) : .clear, in: controlShape)
           .onHover { inside in hover = inside ? g.id : nil }.padding(.horizontal, 8)
+      }
+      if case .waiting(let id) = m.manualState {
+        HStack {
+          ProgressView().controlSize(.small)
+          Text("正在退出" + label(id) + "…").lineLimit(1).truncationMode(.middle)
+          Spacer()
+        }.padding(.horizontal, 16).padding(.top, 7).checked("quit-waiting")
+      } else if case .result(let message) = m.manualState {
+        HStack(alignment: .top) {
+          QuitResult(message: message)
+          Spacer(minLength: 0)
+          Button { m.manualState = .ready } label: {
+            Image(systemName: "xmark").frame(width: 26, height: 22)
+          }.buttonStyle(.plain).accessibilityLabel("收起退出结果").checked("dismiss-result")
+        }.padding(.leading, 16).padding(.trailing, 11).padding(.top, 7)
       }
       Divider().padding(.horizontal, 16).padding(.top, 7)
       HStack(spacing: 10) {

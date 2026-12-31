@@ -20,7 +20,7 @@ extension Group {
 func simulatorOwner(_ a: NSRunningApplication) -> String? {
   let path = a.executableURL?.path ?? ""
   if a.bundleIdentifier == "com.apple.iphonesimulator" || path.contains("/Simulator.app/")
-    || path.contains("/CoreSimulator/") || a.bundleIdentifier == "com.apple.dt.Xcode"
+    || path.contains("/CoreSimulator/")
   {
     return "sim"
   }
@@ -95,35 +95,59 @@ extension Monitor {
   func simulatorActivated(_ app: NSRunningApplication) {
     if let id = simulatorOwner(app), rules[id] != nil { reset(id) }
   }
-  func shutdownMachine(_ group: Group, _ rule: Rule, _ root: ProcessRow) {
+  func manualShutdown(_ group: Group, completion: @escaping (String) -> Void) {
+    guard !preview, !smoke, let root = group.singleMachine else {
+      completion("无法确认唯一运行的模拟设备")
+      return
+    }
+    shutdownMachine(group, root: root, completion: completion)
+  }
+
+  func shutdownMachine(
+    _ group: Group, root: ProcessRow, automatic: (rule: Rule, byIdle: Bool)? = nil,
+    completion: @escaping (String) -> Void = { _ in }
+  ) {
     let id = group.id
+    guard forcing.insert(id).inserted else {
+      completion("正在处理该设备")
+      return
+    }
     let revision = simulatorRevision
-    let prefix = (rule.minutes > 0 ? "闲置 " : "危急 ") + group.name + "，"
+    let prefix = (automatic.map { $0.byIdle ? "后台超时 " : "危急 " } ?? "") + group.name + "，"
+    func finish(_ message: String) {
+      self.forcing.remove(id)
+      self.log(prefix + message)
+      if automatic == nil { self.tick(false) }
+      completion(message)
+    }
     DispatchQueue.global(qos: .utility).async {
       let machine = Machine.list(id).flatMap { Machine.identify(id, $0) }
       DispatchQueue.main.async {
-        guard self.simulatorRevision == revision, self.rules[id] == rule else { return }
-        guard let machine else {
-          self.log(prefix + "未能确认唯一运行设备，跳过关机")
-          return
+        guard let machine else { return finish("无法确认唯一运行设备，已取消关机") }
+        let fresh = scan()
+        let busy = self.observeDevelopment(fresh)
+        guard !busy.contains(id) else { return finish("检测到开发任务，已跳过关机") }
+        guard let current = fresh.first(where: { $0.id == id }),
+          let same = current.singleMachine, same.id == root.id, same.born == root.born
+        else { return finish("运行设备已变化，已取消关机") }
+        if let (rule, byIdle) = automatic {
+          guard self.simulatorRevision == revision, self.rules[id] == rule, !simulatorActive(id),
+            byIdle
+              ? idleReady(rule, self.elapsed[id] ?? 0)
+              : qualifies(rule, current.size, pressure(), false, id)
+          else { return finish("退出条件已变化，已取消关机") }
+          self.prefs.set(Date(), forKey: "lastAction")
         }
-        guard !simulatorActive(id), inspectPID(root.id).born == root.born,
-          let current = self.groups.first(where: { $0.id == id }),
-          current.singleMachine?.born == root.born,
-          idleReady(rule, self.elapsed[id] ?? 0)
-            || qualifies(rule, current.size, pressure(), false, id)
-        else { return }
         self.reset(id)
-        self.prefs.set(Date(), forKey: "lastAction")
-        self.log(prefix + "正在请求关闭模拟设备")
+        self.log(prefix + "正在请求退出模拟设备")
         DispatchQueue.global(qos: .utility).async {
           let ok =
             inspectPID(root.id).born == root.born
             && Machine.run(id, machine.shutdownArguments) != nil
           if ok { Thread.sleep(forTimeInterval: 3) }
           let result =
-            ok ? (inspectPID(root.id).born == root.born ? "关机已请求，仍待确认" : "模拟设备进程已结束") : "关机请求失败"
-          DispatchQueue.main.async { self.log(prefix + result) }
+            ok ? (inspectPID(root.id).born == root.born ? "已请求退出，仍待确认" : "模拟设备已退出") : "退出请求失败"
+          DispatchQueue.main.async { finish(result) }
         }
       }
     }

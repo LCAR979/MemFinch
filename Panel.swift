@@ -207,32 +207,16 @@ struct Panel: View {
             Text(label(t.id)).fontWeight(.medium).lineLimit(1).truncationMode(.middle).help(t.id)
             Spacer(minLength: 6)
             if let r {
-              Text(ruleDetail(t.id, r)).font(.callout).foregroundStyle(.secondary).fixedSize()
+              Text(r.condition + "时退出").font(.callout).foregroundStyle(.secondary)
+                .multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
             }
             Button(r == nil ? "添加规则" : "编辑规则") { editing = t }
               .buttonStyle(RuleListAction()).checked("edit-" + t.id).fixedSize()
           }.padding(.vertical, 7)
           if t.id != items.last?.id { Divider().padding(.leading, 42) }
         }
-        if !m.events.isEmpty {
-          Divider().padding(.top, 14)
-          Text("最近操作").font(.headline).padding(.top, 12).padding(.bottom, 4)
-          ForEach(m.events.indices, id: \.self) { i in
-            ActionRow(raw: m.events[i], items: items)
-            if i + 1 < m.events.count { Divider().padding(.leading, 42) }
-          }
-        }
       }
     }
-  }
-  func ruleDetail(_ id: String, _ r: Rule?) -> String {
-    if let r {
-      let action = platform(id) ? "关闭设备" : r.force ? "强制退出" : "请求退出"
-      let trigger = r.minutes > 0 ? "闲置 \(r.minutes) 分钟" : "危急且占用 ≥ " + memory(r.limit)
-      let elapsed = r.minutes > 0 ? m.elapsed[id].map { "，已计 \($0/60) 分钟" } ?? "" : ""
-      return trigger + "后" + action + elapsed
-    }
-    return "未设置"
   }
 }
 
@@ -285,84 +269,6 @@ struct ProcessLine: View {
           "member-" + String(item.id))
       }
     }
-  }
-}
-
-struct ActionRecord {
-  let time: String
-  let subject: String
-  let status: String
-  let amount: String
-  let note: String
-  static let legacy: DateFormatter = {
-    let f = DateFormatter()
-    f.locale = Locale(identifier: "en_GB")
-    f.dateFormat = "dd/MM/yyyy, HH:mm"
-    return f
-  }()
-  init(_ raw: String) {
-    let parts = raw.range(of: "  ")
-    let stamp = parts.map { String(raw[..<$0.lowerBound]) } ?? ""
-    let content = parts.map { String(raw[$0.upperBound...]) } ?? raw
-    let lines = content.components(separatedBy: "\n")
-    let first = lines[0]
-    if let date = (try? Date(stamp, strategy: Date.FormatStyle(date: .numeric, time: .shortened)))
-      ?? Self.legacy.date(from: stamp)
-    {
-      let c = Calendar.current.dateComponents([.month, .day, .hour, .minute], from: date)
-      let clock = String(format: "%02d:%02d", c.hour ?? 0, c.minute ?? 0)
-      time =
-        Calendar.current.isDateInToday(date) ? clock : "\(c.month ?? 0)月\(c.day ?? 0)日 " + clock
-    } else {
-      time = stamp
-    }
-    let suffixes = [
-      " 已退出并重新启动", " 主进程已退出", " 原进程已退出", " 已退出", " 强制退出请求失败", " 仍在运行，未确认退出", " 仍在运行，请检查保存提示",
-      " 已退出或进程已变化，已取消操作",
-    ]
-    if let suffix = suffixes.first(where: { first.hasSuffix($0) }) {
-      subject = String(first.dropLast(suffix.count))
-      status = suffix.contains("进程已退出") ? "已退出" : String(suffix.dropFirst())
-    } else {
-      subject = first
-      status = ""
-    }
-    amount = lines.count > 1 ? lines[1] : ""
-    note = lines.dropFirst(2).filter { !["未发现残留进程", "相关进程均已退出"].contains($0) }.joined(
-      separator: "\n")
-  }
-}
-struct ActionRow: View {
-  let raw: String
-  let items: [Target]
-  var body: some View {
-    let r = ActionRecord(raw)
-    let item = items.first { label($0.id) == r.subject }
-    HStack(spacing: 12) {
-      if let item { Badge(item.id, 30) } else { Color.clear.frame(width: 30, height: 30) }
-      VStack(alignment: .leading, spacing: 4) {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
-          Text(r.subject).fontWeight(.medium).lineLimit(2).truncationMode(.middle)
-          if !r.status.isEmpty {
-            Text(r.status).foregroundStyle(r.status.contains("失败") ? warningInk : .secondary)
-          }
-          Spacer(minLength: 4)
-          Text(r.time).font(.callout).monospacedDigit().foregroundStyle(.secondary)
-          if !r.amount.isEmpty {
-            if r.amount.hasPrefix("估计释放 ") {
-              HStack(alignment: .firstTextBaseline, spacing: 5) {
-                Text("约释放").foregroundStyle(.secondary).font(.callout)
-                Text(String(r.amount.dropFirst("估计释放 ".count))).fontWeight(.semibold)
-                  .monospacedDigit()
-              }.fixedSize().frame(minWidth: 130, alignment: .trailing)
-            } else {
-              Text(r.amount).font(.callout).foregroundStyle(.secondary)
-            }
-          }
-        }
-        if !r.note.isEmpty { Text(r.note).font(.callout).foregroundStyle(.secondary) }
-      }
-    }.padding(.vertical, 8).help(raw)
   }
 }
 

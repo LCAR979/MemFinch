@@ -5,8 +5,7 @@ func memory(_ n: Int) -> String {
 }
 func level(_ p: Int32) -> String { [1: "正常", 2: "警告", 4: "危急"][Int(p)] ?? "未知" }
 struct ProcessRow: Identifiable {
-  let id: Int32, parent: Int32, path: String, size: Int, born: UInt64, mine: Bool, cpu: UInt64,
-    io: UInt64
+  let id: Int32, parent: Int32, path: String, size: Int, born: UInt64, mine: Bool
   var name: String { (path as NSString).lastPathComponent }
   var bundle: String? {
     guard let r = path.range(of: ".app/", options: .literal) else { return nil }
@@ -52,10 +51,19 @@ struct Group: Identifiable {
     let s = (id as NSString).lastPathComponent
     return s.hasSuffix(".app") ? String(s.dropLast(4)) : s
   }
+  // A VM worker in Contents/MacOS can use more memory than the launcher.
+  func mainProcess(_ executable: String) -> ProcessRow? {
+    guard executable.hasPrefix(id + "/Contents/MacOS/") else { return nil }
+    let candidates = rows.filter { $0.path == executable }
+    guard candidates.count == 1, let row = candidates.first, row.mine, row.born != 0 else {
+      return nil
+    }
+    return row
+  }
   var eligible: NSRunningApplication? {
     guard id.hasPrefix("/Applications/") || id.hasPrefix(NSHomeDirectory() + "/Applications/"),
-      let row = rows.first(where: { $0.mine && $0.path.hasPrefix(id + "/Contents/MacOS/") }),
-      rows.filter({ $0.path == row.path }).count == 1, row.id != getpid(), row.born != 0,
+      let path = Bundle(path: id)?.executableURL?.path,
+      let row = mainProcess(path), row.id != getpid(),
       let a = NSRunningApplication(processIdentifier: row.id), a.activationPolicy == .regular,
       a.bundleURL?.path == id, let bid = a.bundleIdentifier, !bid.hasPrefix("com.apple."),
       !a.isTerminated, inspectPID(row.id).born == row.born
@@ -107,17 +115,48 @@ func scan() -> [Group] {
     if !path.isEmpty {
       map[pid] = ProcessRow(
         id: pid, parent: e.parent, path: path, size: Int((e.bytes + 524288) >> 20), born: e.born,
-        mine: e.mine == 1, cpu: UInt64(Double(e.cpu) * tickToNS), io: e.io)
+        mine: e.mine == 1)
     }
   }
   return grouped(map)
 }
 struct Rule: Codable, Equatable {
-  let limit: Int, force: Bool, bundle: String, minutes: Int
+  let limit: Int, critical: Bool, bundle: String, minutes: Int
+
+  init(limit: Int, critical: Bool, bundle: String, minutes: Int) {
+    self.limit = limit
+    self.critical = critical
+    self.bundle = bundle
+    self.minutes = minutes
+  }
+
+  init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    minutes = try values.decode(Int.self, forKey: .minutes)
+    // Older rules used zero minutes to select pressure instead of idle.
+    critical = try values.decodeIfPresent(Bool.self, forKey: .critical) ?? (minutes == 0)
+    limit = try values.decode(Int.self, forKey: .limit)
+    bundle = try values.decode(String.self, forKey: .bundle)
+  }
+
+  var condition: String {
+    var parts = [String]()
+    if minutes > 0 { parts.append("连续后台 \(minutes) 分钟") }
+    if critical { parts.append("内存危急且占用 ≥ " + memory(limit)) }
+    return parts.joined(separator: "，或")
+  }
 }
 struct Gate {
-  var since = [String: Date](), last: Date?, fired = Date.distantPast
-  mutating func choose(_ candidates: [String], at now: Date) -> String? {
+  struct Candidate: Hashable {
+    let key: String
+    let byIdle: Bool
+  }
+  var since = [Candidate: Date](), last: Date?, fired = Date.distantPast
+  mutating func choose(critical: [String] = [], idle: [String] = [], at now: Date) -> Candidate? {
+    // Each condition must independently pass the stability window.
+    let candidates =
+      critical.map { Candidate(key: $0, byIdle: false) }
+      + idle.map { Candidate(key: $0, byIdle: true) }
     defer { last = now }
     if let t = last, !(0...15).contains(now.timeIntervalSince(t)) { since.removeAll() }
     since = since.filter { candidates.contains($0.key) }
@@ -131,42 +170,26 @@ struct Gate {
   }
 }
 func qualifies(_ rule: Rule, _ mb: Int, _ pressure: Int32, _ active: Bool, _ bid: String?) -> Bool {
-  rule.minutes == 0 && !active && bid == rule.bundle && pressure == 4 && mb >= rule.limit
+  rule.critical && !active && bid == rule.bundle && pressure == 4 && mb >= rule.limit
     && rule.limit >= 512
 }
 
 func idleReady(_ rule: Rule, _ seconds: Int) -> Bool {
   (1...1440).contains(rule.minutes) && seconds >= rule.minutes * 60
 }
-struct Activity {
-  var start: Date
-  var previous: Date
-  var counters: [UInt64: (UInt64, UInt64)]
-  var instance: UInt64
-  mutating func elapsed(
-    _ now: Date, _ id: UInt64, _ current: [UInt64: (UInt64, UInt64)], _ active: Bool
-  ) -> Int {
-    defer {
-      previous = now
-      counters = current
+struct BackgroundTimer {
+  private var start: Date?
+  private var instance: UInt64?
+  mutating func update(_ now: Date, _ id: UInt64, _ active: Bool) -> Int {
+    if active || instance != id {
+      start = nil
       instance = id
     }
-    let dt = now.timeIntervalSince(previous)
-    guard !active, instance == id, dt > 0, dt <= 15, current.keys.count == counters.count else {
-      start = now
+    guard !active else { return 0 }
+    guard let start, start <= now else {
+      self.start = now
       return 0
     }
-    var cpu = 0.0
-    var io = 0.0
-    for (k, v) in current {
-      guard let old = counters[k], v.0 >= old.0, v.1 >= old.1 else {
-        start = now
-        return 0
-      }
-      cpu += Double(v.0 - old.0)
-      io += Double(v.1 - old.1)
-    }
-    if cpu > dt * 0.05 * 1e9 || io > dt * 1_048_576 { start = now }
-    return max(0, Int(now.timeIntervalSince(start)))
+    return Int(now.timeIntervalSince(start))
   }
 }
